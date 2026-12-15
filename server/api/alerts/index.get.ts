@@ -57,7 +57,17 @@ export default defineEventHandler(async (event) => {
     // Ordre de RULE_DEFS (gravité puis type), pas l'ordre alphabétique des clés
     rules: [...rules]
       .sort((a, b) => RULE_DEFS.findIndex((def) => def.key === a.key) - RULE_DEFS.findIndex((def) => def.key === b.key))
-      .map((rule) => ({ key: rule.key, label: describe(rule.key, rule.label), severity: rule.severity, enabled: rule.enabled })),
+      .map((rule) => ({
+        key: rule.key,
+        label: describe(rule.key, rule.label),
+        severity: rule.severity,
+        enabled: rule.enabled,
+        // Seuils modifiables : valeur courante (ou celle par defaut de RULE_DEFS) + bornes
+        fields: (RULE_PARAM_SPECS[rule.key] ?? []).map((spec) => ({
+          ...spec,
+          value: params(rule.key)[spec.name] ?? (RULE_DEFS.find((def) => def.key === rule.key)?.params as Record<string, number> | null)?.[spec.name] ?? spec.min
+        }))
+      })),
     budgetEur: budget,
     telegramConfigured: isTelegramConfigured()
   }

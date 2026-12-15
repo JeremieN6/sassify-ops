@@ -2,9 +2,13 @@
 //
 // Regles (volontairement prudentes, jamais devinees) :
 //   - comptent : abonnements `active` et `past_due` (encore factures) ; pas `trialing`, `canceled`, `incomplete`, `unpaid`, `paused`.
-//   - un prix a paliers, au volume ou a la consommation (`usage_type: metered`) n'a pas de montant mensuel fixe : ignore et compte dans `skipped`.
+//   - prix a paliers (graduated / volume, via `price.tiers` : il faut les ETENDRE a la lecture) et `transform_quantity` : calcules pour la quantite.
+//     Un prix a la consommation (`usage_type: metered`) n'a pas de montant mensuel fixe : ignore et compte dans `skipped`.
+//     Paliers non fournis ou illisibles : ignore et compte dans `skipped.tiered` (jamais devine).
 //   - une devise autre que EUR/USD est ignoree et comptee dans `skipped`.
-//   - remise : seul `percent_off` est applique ; une remise a montant fixe est signalee (`discountsNotApplied`), pas appliquee.
+//   - remise : `percent_off` multiplie le montant ; `amount_off` (montant fixe par facture) est retire, converti au mois, jamais sous 0.
+//     Une remise terminee (`end` passe) ou `duration: once` (reduction ponctuelle, pas recurrente) est ignoree ; une remise dont le coupon n'est pas
+//     lisible (identifiant seul) est comptee dans `discountsUnresolved`, une remise dans une autre devise que EUR/USD dans `discountsNotApplied`.
 
 export type StripePrice = {
   nickname?: string | null
@@ -12,12 +16,15 @@ export type StripePrice = {
   unit_amount_decimal?: string | null
   currency?: string
   billing_scheme?: string
+  tiers_mode?: string | null
+  tiers?: Array<{ up_to?: number | null; unit_amount?: number | null; flat_amount?: number | null }> | null
+  transform_quantity?: { divide_by?: number; round?: string } | null
   recurring?: { interval?: string; interval_count?: number; usage_type?: string } | null
   product?: string | { id?: string; name?: string; metadata?: Record<string, string> | null } | null
 }
 
-type StripeCoupon = { percent_off?: number | null; amount_off?: number | null } | null | undefined
-export type StripeDiscount = { coupon?: StripeCoupon; source?: { coupon?: StripeCoupon } | null }
+type StripeCoupon = { percent_off?: number | null; amount_off?: number | null; currency?: string | null; duration?: string | null } | string | null | undefined
+export type StripeDiscount = { coupon?: StripeCoupon; source?: { coupon?: StripeCoupon } | null; end?: number | null }
 
 export type StripeProduct = { name?: string; metadata?: Record<string, string> | null }
 
@@ -42,6 +49,7 @@ export type MrrResult = {
   unmatchedProducts: string[]
   skipped: { tiered: number; metered: number; currency: number; noInterval: number }
   discountsNotApplied: number
+  discountsUnresolved: number
 }
 
 export type ProjectMap = Record<string, string[]>
@@ -99,31 +107,81 @@ export function matchProject(
   return null
 }
 
-function couponsOf(subscription: StripeSubscription): NonNullable<StripeCoupon>[] {
+type ResolvedCoupon = Exclude<NonNullable<StripeCoupon>, string>
+
+// Coupons lisibles des remises ; `unresolved` compte les remises dont le coupon n'est qu'un identifiant (non etendu a la lecture).
+function couponsOf(subscription: StripeSubscription, nowSec: number): { coupons: ResolvedCoupon[]; unresolved: number } {
   const discounts: Array<StripeDiscount | string | null | undefined> = [subscription.discount, ...(subscription.discounts ?? [])]
-  const coupons: NonNullable<StripeCoupon>[] = []
+  const coupons: ResolvedCoupon[] = []
+  let unresolved = 0
   for (const discount of discounts) {
-    if (!discount || typeof discount === 'string') {
+    if (!discount) {
       continue
     }
+    if (typeof discount === 'string') {
+      unresolved += 1
+      continue
+    }
+    if (typeof discount.end === 'number' && discount.end > 0 && discount.end <= nowSec) {
+      continue // remise terminee
+    }
     const coupon = discount.coupon ?? discount.source?.coupon
-    if (coupon) {
+    if (coupon && typeof coupon === 'object') {
       coupons.push(coupon)
+    } else if (coupon) {
+      unresolved += 1
     }
   }
-  return coupons
+  return { coupons, unresolved }
+}
+
+// Montant mensuel (en centimes de la devise du prix) d'une ligne, ou null si on ne sait pas le calculer sans deviner.
+export function itemCents(price: StripePrice, quantity: number): number | null {
+  const qty = Math.max(0, quantity)
+  if (price.billing_scheme === 'tiered') {
+    const tiers = price.tiers
+    if (!Array.isArray(tiers) || tiers.length === 0 || (price.tiers_mode !== 'graduated' && price.tiers_mode !== 'volume')) {
+      return null
+    }
+    if (price.tiers_mode === 'volume') {
+      const tier = tiers.find((candidate) => candidate.up_to == null || qty <= candidate.up_to)
+      return tier ? qty * (tier.unit_amount ?? 0) + (tier.flat_amount ?? 0) : null
+    }
+    let total = 0
+    let previous = 0
+    for (const tier of tiers) {
+      const upTo = tier.up_to ?? Number.POSITIVE_INFINITY
+      const inTier = Math.min(qty, upTo) - previous
+      if (inTier > 0) {
+        total += inTier * (tier.unit_amount ?? 0) + (tier.flat_amount ?? 0)
+      }
+      if (qty <= upTo) {
+        return total
+      }
+      previous = upTo
+    }
+    return null // quantite au-dela du dernier palier (palier final sans `up_to` absent) : on ne devine pas
+  }
+  if (price.unit_amount == null) {
+    return null
+  }
+  const divideBy = price.transform_quantity?.divide_by
+  const billed = divideBy && divideBy > 0 ? (price.transform_quantity?.round === 'down' ? Math.floor(qty / divideBy) : Math.ceil(qty / divideBy)) : qty
+  return price.unit_amount * billed
 }
 
 export function computeMrr(
   subscriptions: StripeSubscription[],
   map: ProjectMap,
   usdToEur: number,
-  products: Map<string, StripeProduct> = new Map()
+  products: Map<string, StripeProduct> = new Map(),
+  nowMs: number = Date.now()
 ): MrrResult {
   const byProject: MrrResult['byProject'] = new Map()
   const skipped = { tiered: 0, metered: 0, currency: 0, noInterval: 0 }
   const unmatched = new Set<string>()
   let discountsNotApplied = 0
+  let discountsUnresolved = 0
 
   for (const subscription of subscriptions) {
     if (!COUNTED_STATUSES.has(subscription.status)) {
@@ -131,15 +189,24 @@ export function computeMrr(
     }
 
     let factor = 1
-    for (const coupon of couponsOf(subscription)) {
+    const { coupons, unresolved } = couponsOf(subscription, nowMs / 1000)
+    discountsUnresolved += unresolved
+    const fixedOff: Array<{ cents: number; currency: string }> = []
+    for (const coupon of coupons) {
       const percentOff = coupon.percent_off ?? 0
       if (percentOff > 0 && percentOff <= 100) {
         factor *= 1 - percentOff / 100
       }
-      if (coupon.amount_off) {
-        discountsNotApplied += 1
+      if (coupon.amount_off && coupon.amount_off > 0 && coupon.duration !== 'once') {
+        const currency = (coupon.currency ?? '').toLowerCase()
+        if (currency === 'eur' || currency === 'usd') {
+          fixedOff.push({ cents: coupon.amount_off, currency })
+        } else {
+          discountsNotApplied += 1
+        }
       }
     }
+    let perMonthOfSubscription: number | null = null
 
     let subscriptionMrr = 0
     let projectSlug: string | null = null
@@ -154,7 +221,8 @@ export function computeMrr(
         skipped.metered += 1
         continue
       }
-      if (price.billing_scheme === 'tiered' || price.unit_amount == null) {
+      const cents = itemCents(price, item.quantity ?? 1)
+      if (cents === null) {
         skipped.tiered += 1
         continue
       }
@@ -169,8 +237,8 @@ export function computeMrr(
         continue
       }
 
-      const quantity = item.quantity ?? 1
-      const amount = (price.unit_amount / 100) * quantity * perMonth * factor
+      perMonthOfSubscription ??= perMonth
+      const amount = (cents / 100) * perMonth * factor
       subscriptionMrr += currency === 'usd' ? amount * usdToEur : amount
 
       if (!projectResolved) {
@@ -180,6 +248,14 @@ export function computeMrr(
         if (projectSlug === null && name) {
           unmatched.add(name)
         }
+      }
+    }
+
+    // Remise a montant fixe : retiree de la facture, donc ramenee au mois avec la periodicite de l'abonnement.
+    if (fixedOff.length > 0 && perMonthOfSubscription !== null && subscriptionMrr > 0) {
+      for (const off of fixedOff) {
+        const amountEur = (off.cents / 100) * perMonthOfSubscription * (off.currency === 'usd' ? usdToEur : 1)
+        subscriptionMrr = Math.max(0, subscriptionMrr - amountEur)
       }
     }
 
@@ -197,7 +273,7 @@ export function computeMrr(
     bucket.mrrEur = Math.round(bucket.mrrEur * 100) / 100
   }
 
-  return { byProject, unmatchedProducts: [...unmatched].sort(), skipped, discountsNotApplied }
+  return { byProject, unmatchedProducts: [...unmatched].sort(), skipped, discountsNotApplied, discountsUnresolved }
 }
 
 // ---------- Description d'un abonnement pour la table Subscription (aucune donnee personnelle) ----------
