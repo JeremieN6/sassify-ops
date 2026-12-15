@@ -12,7 +12,7 @@ type AlertRow = {
 type Payload = {
   counts: { all: number; open: number; ack: number; done: number }
   rows: AlertRow[]
-  rules: { key: string; label: string; severity: 'CRITICAL' | 'WARNING'; enabled: boolean }[]
+  rules: { key: string; label: string; severity: 'CRITICAL' | 'WARNING'; enabled: boolean; fields: { name: string; label: string; unit: string; min: number; max: number; value: number }[] }[]
   budgetEur: number | null
   telegramConfigured: boolean
 }
@@ -50,6 +50,26 @@ async function acknowledge(alert: AlertRow) {
 async function toggleRule(rule: { key: string; enabled: boolean }) {
   await $fetch(`/api/alert-rules/${rule.key}`, { method: 'PATCH', body: { enabled: !rule.enabled } })
   await refresh()
+}
+
+// Seuils : un formulaire par règle, ouvert à la demande (valeurs saisies gardées localement jusqu'à l'enregistrement)
+const editing = ref<string | null>(null)
+const drafts = reactive<Record<string, Record<string, number>>>({})
+const thresholdMessage = ref<{ key: string; text: string; ok: boolean } | null>(null)
+function editThresholds(rule: Payload['rules'][number]) {
+  drafts[rule.key] = Object.fromEntries(rule.fields.map((field) => [field.name, field.value]))
+  thresholdMessage.value = null
+  editing.value = editing.value === rule.key ? null : rule.key
+}
+async function saveThresholds(rule: Payload['rules'][number]) {
+  try {
+    await $fetch(`/api/alert-rules/${rule.key}`, { method: 'PATCH', body: { params: drafts[rule.key] } })
+    thresholdMessage.value = { key: rule.key, text: 'Seuils enregistrés.', ok: true }
+    await refresh()
+    editing.value = null
+  } catch (err: any) {
+    thresholdMessage.value = { key: rule.key, text: err?.statusMessage || err?.data?.statusMessage || 'Enregistrement impossible', ok: false }
+  }
 }
 
 // Message de test Telegram (action explicite de l'utilisateur : rien n'est envoyé automatiquement)
@@ -121,18 +141,31 @@ async function saveBudget() {
         <div class="flex min-w-0 flex-[1_1_320px] flex-col gap-6">
           <UiPanel title="Règles d'alerte" subtitle="Évaluées en continu par les sondes">
             <ul class="m-0 flex list-none flex-col p-0">
-              <li v-for="rule in data.rules" :key="rule.key" class="flex items-center gap-3 border-t border-line py-3">
-                <input
-                  :id="`rule-${rule.key}`"
-                  type="checkbox"
-                  class="h-4 w-4 flex-none accent-[#5B63F0]"
-                  :checked="rule.enabled"
-                  @change="toggleRule(rule)"
-                />
-                <label :for="`rule-${rule.key}`" class="min-w-0 flex-1 cursor-pointer">
-                  <span class="block">{{ rule.label }}</span>
-                  <span class="text-small font-medium" :class="SEVERITY[rule.severity].text">{{ SEVERITY[rule.severity].label }}</span>
-                </label>
+              <li v-for="rule in data.rules" :key="rule.key" class="flex flex-col gap-3 border-t border-line py-3">
+                <div class="flex items-center gap-3">
+                  <input
+                    :id="`rule-${rule.key}`"
+                    type="checkbox"
+                    class="h-4 w-4 flex-none accent-[#5B63F0]"
+                    :checked="rule.enabled"
+                    @change="toggleRule(rule)"
+                  />
+                  <label :for="`rule-${rule.key}`" class="min-w-0 flex-1 cursor-pointer">
+                    <span class="block">{{ rule.label }}</span>
+                    <span class="text-small font-medium" :class="SEVERITY[rule.severity].text">{{ SEVERITY[rule.severity].label }}</span>
+                  </label>
+                  <button v-if="rule.fields.length" type="button" class="btn-secondary h-9" :aria-expanded="editing === rule.key" @click="editThresholds(rule)">
+                    {{ editing === rule.key ? 'Fermer' : 'Seuils' }}
+                  </button>
+                </div>
+                <form v-if="editing === rule.key && drafts[rule.key]" class="flex flex-wrap items-end gap-3 pl-7" @submit.prevent="saveThresholds(rule)">
+                  <div v-for="field in rule.fields" :key="field.name" class="min-w-[120px] flex-1">
+                    <label class="field-label" :for="`${rule.key}-${field.name}`">{{ field.label }}{{ field.unit ? ` (${field.unit})` : '' }}</label>
+                    <input :id="`${rule.key}-${field.name}`" v-model.number="drafts[rule.key][field.name]" type="number" :min="field.min" :max="field.max" step="1" class="field font-mono" />
+                  </div>
+                  <button class="btn">Enregistrer</button>
+                </form>
+                <p v-if="thresholdMessage?.key === rule.key" class="m-0 pl-7 text-small" :class="thresholdMessage.ok ? 'text-ok' : 'text-crit'" role="status">{{ thresholdMessage.text }}</p>
               </li>
             </ul>
           </UiPanel>

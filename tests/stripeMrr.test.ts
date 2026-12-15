@@ -618,3 +618,99 @@ test('parseLine accepts valid lines only and normalizes bad numbers to null', ()
   assert.deepEqual([parsed.host, parsed.cpuPct, parsed.memPct, parsed.diskPct, parsed.netOutMbps], ['srv1', null, 30.5, null, 0.2])
   assert.deepEqual(parsed.payload, { processes: [{ name: 'web' }] })
 })
+
+// ---------- Paliers, quantite transformee, remises a montant fixe (2026-12-15) ----------
+import { itemCents, type StripePrice } from '../server/utils/stripeMrr.ts'
+import { validateRuleParams } from '../server/utils/ruleParams.ts'
+
+const tiers = [
+  { up_to: 10, unit_amount: 500, flat_amount: null },
+  { up_to: 20, unit_amount: 400, flat_amount: 1000 },
+  { up_to: null, unit_amount: 300, flat_amount: null }
+]
+const tieredPrice = (mode: string, extra: Partial<StripePrice> = {}): StripePrice => ({
+  billing_scheme: 'tiered', tiers_mode: mode, tiers, currency: 'eur', recurring: { interval: 'month', interval_count: 1 }, product: 'prod_clip', ...extra
+})
+
+test('paliers progressifs (graduated) : somme des tranches + frais fixes', () => {
+  assert.equal(itemCents(tieredPrice('graduated'), 5), 2500)
+  assert.equal(itemCents(tieredPrice('graduated'), 10), 5000)
+  assert.equal(itemCents(tieredPrice('graduated'), 15), 5000 + 5 * 400 + 1000)
+  assert.equal(itemCents(tieredPrice('graduated'), 25), 5000 + 4000 + 1000 + 5 * 300)
+})
+
+test('paliers au volume (volume) : tout au tarif du palier atteint', () => {
+  assert.equal(itemCents(tieredPrice('volume'), 5), 2500)
+  assert.equal(itemCents(tieredPrice('volume'), 15), 15 * 400 + 1000)
+  assert.equal(itemCents(tieredPrice('volume'), 50), 50 * 300)
+})
+
+test('paliers absents ou mode inconnu : null (jamais devine)', () => {
+  assert.equal(itemCents({ billing_scheme: 'tiered', tiers_mode: 'graduated' }, 3), null)
+  assert.equal(itemCents(tieredPrice('bizarre'), 3), null)
+  assert.equal(itemCents({ billing_scheme: 'per_unit', unit_amount: null }, 3), null)
+})
+
+test('transform_quantity : arrondi au superieur par defaut, inferieur si demande', () => {
+  assert.equal(itemCents({ unit_amount: 100, transform_quantity: { divide_by: 10, round: 'up' } }, 25), 300)
+  assert.equal(itemCents({ unit_amount: 100, transform_quantity: { divide_by: 10, round: 'down' } }, 25), 200)
+  assert.equal(itemCents({ unit_amount: 100 }, 4), 400)
+})
+
+test('MRR : un abonnement a paliers est compte (plus ignore)', () => {
+  const subscription: StripeSubscription = { id: 's1', status: 'active', items: { data: [{ quantity: 15, price: tieredPrice('volume') }] } }
+  const result = computeMrr([subscription], map, 0.92, products)
+  assert.equal(total(result, 'clippeak')?.mrrEur, 70)
+  assert.equal(result.skipped.tiered, 0)
+})
+
+const withDiscount = (discount: object, over: Partial<StripeSubscription> = {}): StripeSubscription => ({
+  id: 's2', status: 'active', discounts: [discount as never],
+  items: { data: [{ quantity: 1, price: { unit_amount: 2900, currency: 'eur', recurring: { interval: 'month', interval_count: 1 }, product: 'prod_clip' } }] },
+  ...over
+})
+
+test('remise a montant fixe (forever) : retiree du MRR', () => {
+  const result = computeMrr([withDiscount({ coupon: { amount_off: 500, currency: 'eur', duration: 'forever' } })], map, 0.92, products)
+  assert.equal(total(result, 'clippeak')?.mrrEur, 24)
+})
+
+test('remise a montant fixe sur un abonnement annuel : ramenee au mois, jamais sous 0', () => {
+  const yearly = withDiscount({ coupon: { amount_off: 12000, currency: 'eur', duration: 'repeating' } })
+  yearly.items!.data![0].price!.recurring = { interval: 'year', interval_count: 1 }
+  yearly.items!.data![0].price!.unit_amount = 24000
+  assert.equal(total(computeMrr([yearly], map, 0.92, products), 'clippeak')?.mrrEur, 10)
+  const big = withDiscount({ coupon: { amount_off: 999999, currency: 'eur', duration: 'forever' } })
+  assert.equal(total(computeMrr([big], map, 0.92, products), 'clippeak')?.mrrEur ?? 0, 0)
+})
+
+test('remise en pourcentage via source.coupon, puis montant fixe', () => {
+  const result = computeMrr([withDiscount({ source: { coupon: { percent_off: 50 } } }, { discounts: [{ source: { coupon: { percent_off: 50 } } }, { coupon: { amount_off: 200, currency: 'eur', duration: 'forever' } }] })], map, 0.92, products)
+  assert.equal(total(result, 'clippeak')?.mrrEur, 12.5)
+})
+
+test('remise terminee, ponctuelle (once), autre devise ou identifiant seul : jamais appliquee a tort', () => {
+  const now = Date.now()
+  const ended = computeMrr([withDiscount({ end: Math.floor(now / 1000) - 60, coupon: { amount_off: 500, currency: 'eur', duration: 'repeating' } })], map, 0.92, products, now)
+  assert.equal(total(ended, 'clippeak')?.mrrEur, 29)
+  const once = computeMrr([withDiscount({ coupon: { amount_off: 500, currency: 'eur', duration: 'once' } })], map, 0.92, products)
+  assert.equal(total(once, 'clippeak')?.mrrEur, 29)
+  const gbp = computeMrr([withDiscount({ coupon: { amount_off: 500, currency: 'gbp', duration: 'forever' } })], map, 0.92, products)
+  assert.equal(total(gbp, 'clippeak')?.mrrEur, 29)
+  assert.equal(gbp.discountsNotApplied, 1)
+  const id = computeMrr([withDiscount('di_123' as never)], map, 0.92, products)
+  assert.equal(total(id, 'clippeak')?.mrrEur, 29)
+  assert.equal(id.discountsUnresolved, 1)
+})
+
+test('seuils d\'alerte : validation (entiers, bornes, noms connus)', () => {
+  assert.deepEqual(validateRuleParams('server_disk', { pct: 80 }), { ok: true, params: { pct: 80 } })
+  assert.equal(validateRuleParams('server_disk', { pct: 100 }).ok, false)
+  assert.equal(validateRuleParams('server_disk', { pct: 80.5 }).ok, false)
+  assert.equal(validateRuleParams('server_disk', { pct: '80' }).ok, false)
+  assert.equal(validateRuleParams('server_disk', { pct: 80, extra: 1 }).ok, false)
+  assert.equal(validateRuleParams('server_cpu', { pct: 90 }).ok, false) // windowMin manquant
+  assert.equal(validateRuleParams('server_cpu', { pct: 90, windowMin: 41 }).ok, false)
+  assert.equal(validateRuleParams('service_down', {}).ok, false)
+  assert.equal(validateRuleParams('latency_high', null).ok, false)
+})

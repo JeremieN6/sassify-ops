@@ -20,8 +20,14 @@ type StripeList<T> = { data: T[]; has_more: boolean }
 
 export type AccountMap = Record<string, string>
 
-async function stripeRequest<T>(key: string, account: string, path: string, params: Record<string, string>): Promise<T> {
-  const query = new URLSearchParams(params).toString()
+type Params = Record<string, string | string[]>
+
+async function stripeRequest<T>(key: string, account: string, path: string, params: Params): Promise<T> {
+  const search = new URLSearchParams()
+  for (const [name, value] of Object.entries(params)) {
+    for (const item of Array.isArray(value) ? value : [value]) search.append(name, item)
+  }
+  const query = search.toString()
   const response = await fetch(`${BASE}${path}${query ? `?${query}` : ''}`, {
     headers: { authorization: `Bearer ${key}`, 'stripe-context': account, 'stripe-version': STRIPE_VERSION },
     signal: AbortSignal.timeout(20_000)
@@ -42,7 +48,7 @@ async function stripeRequest<T>(key: string, account: string, path: string, para
   return (await response.json()) as T
 }
 
-const stripeGet = <T>(key: string, account: string, path: string, params: Record<string, string>) =>
+const stripeGet = <T>(key: string, account: string, path: string, params: Params) =>
   stripeRequest<StripeList<T>>(key, account, path, params)
 
 // Libelles des clients (nom, ou e-mail masque) pour des abonnements nouveaux. Au plus `limit` appels par passage ; au premier refus
@@ -75,13 +81,23 @@ export async function fetchCustomerLabels(
   return { labels, denied: false }
 }
 
-async function listSubscriptions(key: string, account: string): Promise<StripeSubscription[]> {
+// Extensions demandees a Stripe pour calculer le MRR : paliers des prix (`tiers`) et remises (coupon complet au lieu d'un identifiant).
+// Echelle de repli : si Stripe refuse une extension (HTTP 400), on retente avec moins, jusqu'a la lecture simple (l'ancien comportement).
+const EXPAND_LADDER: string[][] = [
+  ['data.items.data.price.tiers', 'data.discounts', 'data.discounts.source.coupon'],
+  ['data.items.data.price.tiers', 'data.discounts'],
+  ['data.items.data.price.tiers'],
+  []
+]
+
+async function listSubscriptionsExpanded(key: string, account: string, expand: string[]): Promise<StripeSubscription[]> {
   const all: StripeSubscription[] = []
   let startingAfter = ''
   for (let page = 0; page < MAX_PAGES; page++) {
     const result = await stripeGet<StripeSubscription>(key, account, '/subscriptions', {
       status: 'all',
       limit: '100',
+      ...(expand.length ? { expand } : {}),
       ...(startingAfter ? { starting_after: startingAfter } : {})
     })
     all.push(...result.data)
@@ -93,9 +109,23 @@ async function listSubscriptions(key: string, account: string): Promise<StripeSu
   throw new Error(`plus de ${MAX_PAGES} pages d'abonnements, synchronisation interrompue`)
 }
 
+async function listSubscriptions(key: string, account: string): Promise<StripeSubscription[]> {
+  let lastError: unknown
+  for (const expand of EXPAND_LADDER) {
+    try {
+      return await listSubscriptionsExpanded(key, account, expand)
+    } catch (error) {
+      lastError = error
+      if (!(error instanceof Error) || !/HTTP 400/.test(error.message)) throw error
+    }
+  }
+  throw lastError
+}
+
 // Noms des produits (= plans). Droit "Produits : lecture" requis ; sans lui on continue (le plan retombe sur le surnom du prix).
-async function listProducts(key: string, account: string): Promise<Map<string, StripeProduct>> {
+async function listProducts(key: string, account: string): Promise<{ products: Map<string, StripeProduct>; error?: string }> {
   const products = new Map<string, StripeProduct>()
+  let error: string | undefined
   try {
     let startingAfter = ''
     for (let page = 0; page < MAX_PAGES; page++) {
@@ -108,10 +138,30 @@ async function listProducts(key: string, account: string): Promise<Map<string, S
       }
       startingAfter = result.data[result.data.length - 1].id
     }
-  } catch {
-    // produits illisibles : plans nommes par le surnom du prix, ou "Plan inconnu"
+  } catch (caught) {
+    // produits illisibles : plans nommes par le surnom du prix, ou "Plan inconnu" (le message est remonte dans le resultat de la synchro)
+    error = caught instanceof Error ? caught.message : 'erreur inconnue'
   }
-  return products
+  return { products, error }
+}
+
+// Produits references par les abonnements mais absents de la liste (archives, liste refusee...) : lecture un par un, 20 au plus.
+async function fillMissingProducts(key: string, account: string, products: Map<string, StripeProduct>, subscriptions: StripeSubscription[]) {
+  const missing = new Set<string>()
+  for (const subscription of subscriptions) {
+    for (const item of subscription.items?.data ?? []) {
+      const product = item.price?.product
+      if (typeof product === 'string' && !products.has(product)) missing.add(product)
+    }
+  }
+  for (const id of [...missing].slice(0, 20)) {
+    try {
+      const product = await stripeRequest<StripeProduct>(key, account, `/products/${encodeURIComponent(id)}`, {})
+      products.set(id, { name: product.name, metadata: product.metadata })
+    } catch {
+      // produit illisible : le plan restera "Plan inconnu"
+    }
+  }
 }
 
 type StoredSubscription = { id: string; status: string; plan: string; mrrEur: unknown; cancelAtPeriodEnd: boolean; currentPeriodEnd: Date | null; customerLabel?: string | null }
@@ -159,6 +209,8 @@ export type StripeAccountResult = {
   subscribers?: number
   skipped?: { tiered: number; metered: number; currency: number; noInterval: number }
   discountsNotApplied?: number
+  discountsUnresolved?: number
+  productsError?: string
   error?: string
 }
 
@@ -188,7 +240,9 @@ export async function syncStripeMrr(): Promise<StripeSyncResult> {
   for (const slug of slugs) {
     try {
       const subscriptions = await listSubscriptions(key, accounts[slug])
-      const products = await listProducts(key, accounts[slug])
+      const listed = await listProducts(key, accounts[slug])
+      const products = listed.products
+      await fillMissingProducts(key, accounts[slug], products, subscriptions)
       const computed = computeMrr(subscriptions, {}, usdToEur, products)
       const bucket = computed.byProject.get(null) ?? { mrrEur: 0, subscribers: 0 }
 
@@ -241,7 +295,9 @@ export async function syncStripeMrr(): Promise<StripeSyncResult> {
         mrrEur: bucket.mrrEur,
         subscribers: bucket.subscribers,
         skipped: computed.skipped,
-        discountsNotApplied: computed.discountsNotApplied
+        discountsNotApplied: computed.discountsNotApplied,
+        discountsUnresolved: computed.discountsUnresolved,
+        productsError: listed.error
       })
     } catch (error) {
       results.push({ slug, ok: false, error: error instanceof Error ? error.message : 'erreur inconnue' })
